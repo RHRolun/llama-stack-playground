@@ -243,6 +243,7 @@ def tool_chat_page():
     @st.cache_resource
     def create_agent():
         if "agent_type" in st.session_state and st.session_state.agent_type == AgentType.REACT:
+            # ReActAgent uses simplified API (shields not supported)
             return ReActAgent(
                 client=client,
                 model=model,
@@ -251,37 +252,42 @@ def tool_chat_page():
                     "type": "json_schema",
                     "json_schema": ReActOutput.model_json_schema(),
                 },
-                sampling_params={
-                    "strategy": get_strategy(temperature, top_p),
-                    "max_tokens": max_tokens,
-                    "repetition_penalty": repetition_penalty,
-                },
-                input_shields= input_shields,
-                output_shields= output_shields,
-            )
+            ), None  # Return tuple (agent, agent_id) - agent_id is None for simplified API
         else:
             updated_system_prompt = system_prompt.strip()
             updated_system_prompt = updated_system_prompt if updated_system_prompt.strip().endswith('.') else updated_system_prompt + '.'
-            return Agent(
-                client,
-                model=model,
-                instructions=f"{updated_system_prompt} When you use a tool always respond with a summary of the result.",
-                tools=updated_toolgroup_selection,
-                sampling_params={
+
+            # Use lower-level agents API to support shields and sampling_params
+            agent_config = {
+                "model": model,
+                "instructions": f"{updated_system_prompt} When you use a tool always respond with a summary of the result.",
+                "toolgroups": updated_toolgroup_selection,
+                "sampling_params": {
                     "strategy": get_strategy(temperature, top_p),
                     "max_tokens": max_tokens,
                     "repetition_penalty": repetition_penalty,
                 },
-                input_shields= input_shields,
-                output_shields= output_shields,
-            )
+                "input_shields": input_shields if input_shields else [],
+                "output_shields": output_shields if output_shields else [],
+                "max_infer_iters": 10,
+            }
+
+            agent_response = client.alpha.agents.create(agent_config=agent_config)
+            return None, agent_response.agent_id  # Return tuple (agent, agent_id)
 
     if processing_mode == "Agent-based":
         st.session_state.agent_type = agent_type
-        agent = create_agent()
+        agent, agent_id = create_agent()
 
         if "agent_session_id" not in st.session_state:
-            st.session_state["agent_session_id"] = agent.create_session(session_name=f"tool_demo_{uuid.uuid4()}")
+            if agent is not None:
+                # Simplified Agent API
+                st.session_state["agent_session_id"] = agent.create_session(session_name=f"tool_demo_{uuid.uuid4()}")
+            else:
+                # Lower-level agents API (alpha)
+                session_response = client.alpha.agents.session.create(agent_id=agent_id, session_name=f"tool_demo_{uuid.uuid4()}")
+                st.session_state["agent_session_id"] = session_response.session_id
+                st.session_state["agent_id"] = agent_id
 
         session_id = st.session_state["agent_session_id"]
 
@@ -480,11 +486,21 @@ def tool_chat_page():
 
     def agent_process_prompt(prompt, debug_events_list):
         # Send the prompt to the agent
-        turn_response = agent.create_turn(
-            session_id=session_id,
-            messages=[{"role": "user", "content": prompt}],
-            stream=True,
-        )
+        if agent is not None:
+            # Simplified Agent API (ReActAgent)
+            turn_response = agent.create_turn(
+                session_id=session_id,
+                messages=[{"role": "user", "content": prompt}],
+                stream=True,
+            )
+        else:
+            # Lower-level agents API (alpha) - Regular agent with shields support
+            turn_response = client.alpha.agents.turn.create(
+                agent_id=st.session_state.get("agent_id"),
+                session_id=session_id,
+                messages=[{"role": "user", "content": prompt}],
+                stream=True,
+            )
         response_content = st.write_stream(response_generator(turn_response, debug_events_list))
         st.session_state.messages.append({"role": "assistant", "content": response_content})
 
